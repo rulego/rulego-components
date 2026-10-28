@@ -338,6 +338,12 @@ func (ws *FastHttpWebsocket) Destroy() {
 }
 
 func (ws *FastHttpWebsocket) Restart() error {
+	if ws.fastHttpEndpoint != nil && ws.fastHttpEndpoint.SharedNode.InstanceId != "" {
+		// 借用方：重注册自己的路由即可，不再经内嵌端点逐层重启共享 server
+		ws.reAddRouters()
+		return nil
+	}
+
 	if ws.fastHttpEndpoint != nil {
 		if err := ws.fastHttpEndpoint.Restart(); err != nil {
 			return err
@@ -345,8 +351,9 @@ func (ws *FastHttpWebsocket) Restart() error {
 	}
 
 	if ws.SharedNode.InstanceId != "" {
-		if shared, err := ws.SharedNode.GetSafely(); err == nil {
-			return shared.Restart()
+		if _, err := ws.SharedNode.GetSafely(); err == nil {
+			ws.reAddRouters()
+			return nil
 		} else {
 			return err
 		}
@@ -381,8 +388,31 @@ func (ws *FastHttpWebsocket) Restart() error {
 	return nil
 }
 
+// reAddRouters 重注册 RouterStorage 中的全部路由（借用方 Restart 用）
+func (ws *FastHttpWebsocket) reAddRouters() {
+	ws.RLock()
+	routers := make([]endpointApi.Router, 0, len(ws.RouterStorage))
+	for _, item := range ws.RouterStorage {
+		routers = append(routers, item)
+	}
+	ws.RUnlock()
+	for _, item := range routers {
+		if len(item.GetParams()) == 0 {
+			item.SetParams("GET")
+		}
+		if _, err := ws.AddRouter(item, item.GetParams()...); err != nil {
+			ws.errorf("fasthttp websocket add router path:=%s error:%v", item.FromToString(), err)
+		}
+	}
+}
+
 func (ws *FastHttpWebsocket) Close() error {
-	if ws.fastHttpEndpoint != nil {
+	//先摘除本端点的升级路由，避免关闭后路由仍可握手
+	ws.unregisterOwnHandlers()
+
+	// 借用场景：内嵌 fasthttp 端点的 Close 只做「删自有路由+原位重建」，不再重启
+	// 共享 server；ws 的路由不进 RouterStorage，直接挂在共享路由表上，重建即卸下
+	if ws.fastHttpEndpoint != nil && ws.fastHttpEndpoint.SharedNode.InstanceId != "" {
 		if err := ws.fastHttpEndpoint.Close(); err != nil {
 			return err
 		}
@@ -395,14 +425,46 @@ func (ws *FastHttpWebsocket) Close() error {
 			for key := range ws.RouterStorage {
 				shared.deleteRouter(key)
 			}
-			//重启共享服务
-			return shared.Restart()
+			shared.rebuildUnderlyingRouter()
+			return nil
 		}
 	}
 
+	if ws.fastHttpEndpoint != nil && ws.fastHttpEndpoint.SharedNode.InstanceId == "" {
+		if err := ws.fastHttpEndpoint.Close(); err != nil {
+			return err
+		}
+	}
 	ws.started = false
 	ws.BaseEndpoint.Destroy()
 	return nil
+}
+
+// rebuildUnderlyingRouter 重建 ws 共享 owner 底层的 fasthttp 路由表
+func (ws *FastHttpWebsocket) rebuildUnderlyingRouter() {
+	fh := ws.fastHttpEndpoint
+	if fh == nil || !fh.Started() {
+		return
+	}
+	fh.Lock()
+	snapshot := fh.rebuildRouterLocked()
+	fh.Unlock()
+	fh.fireRestartEvent(snapshot)
+}
+
+func (ws *FastHttpWebsocket) unregisterOwnHandlers() {
+	var paths []string
+	ws.RLock()
+	for _, item := range ws.RouterStorage {
+		paths = append(paths, item.FromToString())
+	}
+	ws.RUnlock()
+	//ws 与内嵌 fasthttp 是不同对象，锁互不相干，可直接注销
+	for _, path := range paths {
+		if ws.fastHttpEndpoint != nil {
+			ws.fastHttpEndpoint.UnregisterHandler("GET", path)
+		}
+	}
 }
 
 func (ws *FastHttpWebsocket) Id() string {
@@ -495,8 +557,8 @@ func (ws *FastHttpWebsocket) addRouter(routers ...endpointApi.Router) *FastHttpW
 		ws.RouterStorage[item.GetId()] = item
 		// 转换路径参数格式：将 :id 格式转换为 {id} 格式
 		path := convertPathParams(item.FromToString())
-		//添加到fasthttp路由器
-		ws.fastHttpEndpoint.Router().GET(path, ws.handler(item))
+		//必须经 RegisterHandler 进回放清单，裸写的路由会在重建换表时丢失
+		ws.fastHttpEndpoint.RegisterHandler("GET", path, ws.handler(item))
 	}
 
 	return ws

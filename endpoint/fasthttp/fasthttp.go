@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rulego/rulego/endpoint/rest"
@@ -78,6 +79,29 @@ type Endpoint = FastHttp
 
 var _ endpointApi.Endpoint = (*Endpoint)(nil)
 var _ endpointApi.HttpEndpoint = (*Endpoint)(nil)
+
+// handlerHolder 是 fasthttp.Server.Handler 的稳定代理：服务运行期只原子更换
+// 内部路由表指针，不能直接改写 Server.Handler（每请求读取该字段，存在 data race）
+type handlerHolder struct {
+	h atomic.Pointer[router.Router]
+}
+
+func (hh *handlerHolder) handler(ctx *fasthttp.RequestCtx) {
+	if r := hh.h.Load(); r != nil {
+		r.Handler(ctx)
+	}
+}
+
+// corsInterceptor 为响应补跨域头。在 Init 装配一次；
+// 不能放 newRouter（Restart/重建会反复调用导致重复追加）
+var corsInterceptor = func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	if respMsg, ok := exchange.Out.(*ResponseMessage); ok && respMsg.ctx != nil {
+		respMsg.SetHeader(HeaderKeyAccessControlAllowOrigin, HeaderValueAll)
+		respMsg.SetHeader(HeaderKeyAccessControlAllowMethods, HeaderValueAll)
+		respMsg.SetHeader(HeaderKeyAccessControlAllowHeaders, HeaderValueAll)
+	}
+	return true
+}
 
 // 注册组件
 // 短连接/高并发场景吞吐提升约 20%~30%，常规 keep-alive API 提升约 7%~10%
@@ -636,6 +660,11 @@ type FastHttp struct {
 	started bool
 	// resourceMapping is the resource mapping for static file serving
 	resourceMapping string
+	// handlerHolder 是 Server.Handler 的稳定代理，重建路由表时原子换内部指针
+	handlerHolder *handlerHolder
+	// extraHandlers 记录绕过 RouterStorage 的自定义 handler 路由（如 WebSocket 升级），
+	// 重建路由表时随 RouterStorage 一并回放，否则这些路由会在重建时丢失
+	extraHandlers map[string]fasthttp.RequestHandler
 }
 
 // Type 组件类型
@@ -664,6 +693,9 @@ func (fh *FastHttp) Init(ruleConfig types.Config, configuration types.Configurat
 		return err
 	}
 	fh.RuleConfig = ruleConfig
+	if fh.Config.AllowCors {
+		fh.AddInterceptors(corsInterceptor)
+	}
 	return fh.SharedNode.InitWithClose(fh.RuleConfig, fh.Type(), fh.Config.Server, false, func() (*FastHttp, error) {
 		return fh.initServer()
 	}, func(server *FastHttp) error {
@@ -685,7 +717,23 @@ func (fh *FastHttp) Restart() error {
 
 	if fh.SharedNode.InstanceId != "" {
 		if shared, err := fh.SharedNode.GetSafely(); err == nil {
-			return shared.Restart()
+			// 只重注册自有路由，addRouter 运行期会原位重建共享路由表；
+			// 不能调 shared.Restart()，那会断开共享 server 上的全部在途连接
+			fh.RLock()
+			routers := make([]endpointApi.Router, 0, len(fh.RouterStorage))
+			for _, item := range fh.RouterStorage {
+				routers = append(routers, item)
+			}
+			fh.RUnlock()
+			for _, item := range routers {
+				if len(item.GetParams()) == 0 {
+					item.SetParams("GET")
+				}
+				if _, err := shared.AddRouter(item, item.GetParams()...); err != nil {
+					fh.errorf("fasthttp add router path:=%s error:%v", item.FromToString(), err)
+				}
+			}
+			return nil
 		} else {
 			return err
 		}
@@ -724,7 +772,13 @@ func (fh *FastHttp) Restart() error {
 			}
 		}
 	}
-	if fh.resourceMapping != "" {
+	// 启动态 AddRouter 的逐条重建已回放静态文件，尾部不能再直接注册（重复注册
+	// panic）；空路由表时也靠这次重建让静态文件生效。未启动才直接补注册
+	if fh.Started() {
+		fh.Lock()
+		fh.rebuildRouterLocked()
+		fh.Unlock()
+	} else if fh.resourceMapping != "" {
 		fh.RegisterStaticFiles(fh.resourceMapping)
 	}
 	return nil
@@ -745,7 +799,9 @@ func (fh *FastHttp) shutdownServer() {
 	if fh.Config.Server != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = server.ShutdownWithContext(ctx)
+		if err := server.ShutdownWithContext(ctx); err != nil {
+			fh.errorf("fasthttp graceful shutdown failed: %v", err)
+		}
 	}
 
 	// 等待一小段时间确保端口完全释放
@@ -769,8 +825,16 @@ func (fh *FastHttp) Close() error {
 			for key := range fh.RouterStorage {
 				shared.deleteRouter(key)
 			}
-			//重启共享服务
-			return shared.Restart()
+			//如果共享服务已经停止，则不需要重建
+			if !shared.Started() {
+				return nil
+			}
+			//删除自有路由后原位重建共享路由表并原子换入，listener 不动
+			shared.Lock()
+			snapshot := shared.rebuildRouterLocked()
+			shared.Unlock()
+			shared.fireRestartEvent(snapshot)
+			return nil
 		}
 	}
 
@@ -873,19 +937,16 @@ func (fh *FastHttp) addRouter(method string, routers ...endpointApi.Router) erro
 			if fh.router == nil {
 				fh.newRouter()
 			}
-			isWait := false
-			isStreaming := false
-			hasTo := false
-			if from := item.GetFrom(); from != nil {
-				if to := from.GetTo(); to != nil {
-					isWait = to.IsWait()
-					hasTo = true
-				}
-				isStreaming = configIsStreaming(from.GetConfiguration())
+			// 未启动时原地注册（避免启动期逐条重建整表）；启动后重建换表，
+			// 否则与并发请求读路由树构成写读竞态
+			if fh.started {
+				fh.rebuildRouterLocked()
+			} else {
+				isWait, isStreaming, hasTo := routerFlags(item)
+				// 转换路径参数格式：将 :id 格式转换为 {id} 格式
+				path = convertPathParams(path)
+				fh.router.Handle(method, path, fh.handler(item, isWait, isStreaming, hasTo))
 			}
-			// 转换路径参数格式：将 :id 格式转换为 {id} 格式
-			path = convertPathParams(path)
-			fh.router.Handle(method, path, fh.handler(item, isWait, isStreaming, hasTo))
 		}
 	}
 	return nil
@@ -966,6 +1027,12 @@ func (fh *FastHttp) RegisterStaticFiles(resourceMapping string) endpointApi.Http
 		return fh
 	}
 	fh.resourceMapping = resourceMapping
+	fh.serveStaticFiles(fh.Router(), resourceMapping)
+	return fh
+}
+
+// serveStaticFiles 在指定路由表上注册静态文件映射
+func (fh *FastHttp) serveStaticFiles(r *router.Router, resourceMapping string) {
 	mapping := strings.Split(resourceMapping, ",")
 	for _, item := range mapping {
 		files := strings.Split(item, "=")
@@ -988,11 +1055,17 @@ func (fh *FastHttp) RegisterStaticFiles(resourceMapping string) endpointApi.Http
 				}
 			}
 
-			// 使用 router 的 ServeFiles 方法
-			fh.Router().ServeFiles(urlPath, localDir)
+			// 重建回放与 Restart 尾部都会注册同一映射，重复注册按已存在处理
+			func() {
+				defer func() {
+					if e := recover(); e != nil {
+						fh.errorf("register static files %s: %v", urlPath, e)
+					}
+				}()
+				r.ServeFiles(urlPath, localDir)
+			}()
 		}
 	}
-	return fh
 }
 
 func (fh *FastHttp) checkIsInitSharedNode() error {
@@ -1359,17 +1432,139 @@ func (fh *FastHttp) newRouter() *router.Router {
 				ctx.Response.SetBodyString("Not Found")
 			}
 		}
-
-		fh.AddInterceptors(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
-			if respMsg, ok := exchange.Out.(*ResponseMessage); ok && respMsg.ctx != nil {
-				respMsg.SetHeader(HeaderKeyAccessControlAllowOrigin, HeaderValueAll)
-				respMsg.SetHeader(HeaderKeyAccessControlAllowMethods, HeaderValueAll)
-				respMsg.SetHeader(HeaderKeyAccessControlAllowHeaders, HeaderValueAll)
-			}
-			return true
-		})
 	}
 	return fh.router
+}
+
+// routerFlags 提取路由的处理标志（同步等待/流式/是否带 To）
+func routerFlags(item endpointApi.Router) (isWait, isStreaming, hasTo bool) {
+	if from := item.GetFrom(); from != nil {
+		if to := from.GetTo(); to != nil {
+			isWait = to.IsWait()
+			hasTo = true
+		}
+		isStreaming = configIsStreaming(from.GetConfiguration())
+	}
+	return
+}
+
+// rebuildRouterLocked 依据 RouterStorage 重建路由表并原子换入 handlerHolder，
+// 调用方必须已持有 fh.Lock。listener 与 Server 实例不动，在途请求在旧表上自然跑完。
+// 返回非 disabled 路由快照（对齐 Restart 的 EventRestart 载荷），未启动时返回 nil
+func (fh *FastHttp) rebuildRouterLocked() map[string]endpointApi.Router {
+	if !fh.started || fh.Server == nil {
+		return nil
+	}
+	old := fh.router
+	fresh := fh.newRouter()
+	if old != nil {
+		//保留宿主自定义或 CORS 默认的 GlobalOPTIONS/NotFound
+		fresh.GlobalOPTIONS = old.GlobalOPTIONS
+		fresh.NotFound = old.NotFound
+	}
+	snapshot := make(map[string]endpointApi.Router)
+	for _, item := range fh.RouterStorage {
+		if item.IsDisable() {
+			continue
+		}
+		snapshot[item.GetId()] = item
+		if len(item.GetParams()) == 0 {
+			item.SetParams("GET")
+		}
+		method := strings.ToUpper(str.ToString(item.GetParams()[0]))
+		func() {
+			// fasthttp router 重复注册/通配冲突在注册期 panic，逐条兜底避免拖垮整表
+			defer func() {
+				if e := recover(); e != nil {
+					fh.errorf("rebuild router %s: %v", item.FromToString(), e)
+				}
+			}()
+			isWait, isStreaming, hasTo := routerFlags(item)
+			fresh.Handle(method, convertPathParams(item.FromToString()), fh.handler(item, isWait, isStreaming, hasTo))
+		}()
+	}
+	// 静态文件必须在换指针之前挂到 fresh 上，否则会注册到已卸下的旧表
+	if fh.resourceMapping != "" {
+		fh.serveStaticFiles(fresh, fh.resourceMapping)
+	}
+	for key, handler := range fh.extraHandlers {
+		method, path, ok := strings.Cut(key, ":")
+		if !ok {
+			continue
+		}
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					fh.errorf("rebuild handler %s: %v", key, e)
+				}
+			}()
+			fresh.Handle(method, path, handler)
+		}()
+	}
+	fh.handlerHolder.h.Store(fresh)
+	return snapshot
+}
+
+// fireRestartEvent 重建后补发 EventRestart，避免仓外宿主依赖重启事件感知路由表变化
+func (fh *FastHttp) fireRestartEvent(snapshot map[string]endpointApi.Router) {
+	if fh.OnEvent != nil && snapshot != nil {
+		fh.OnEvent(endpointApi.EventRestart, snapshot)
+	}
+}
+
+// RegisterHandler 注册不经 DoProcess 消息管线的自定义 handler 路由（如 WebSocket 升级）。
+// 借用模式下路由落在共享实例上；路由表重建时随 extraHandlers 回放
+func (fh *FastHttp) RegisterHandler(method, path string, handler fasthttp.RequestHandler) {
+	if err := fh.checkIsInitSharedNode(); err != nil {
+		fh.errorf("register handler %s %s: %v", method, path, err)
+		return
+	}
+	target := fh
+	if fromPool, err := fh.SharedNode.GetSafely(); err == nil {
+		target = fromPool
+	}
+	method = strings.ToUpper(method)
+	path = convertPathParams(strings.TrimSpace(path))
+	target.Lock()
+	defer target.Unlock()
+	if target.extraHandlers == nil {
+		target.extraHandlers = make(map[string]fasthttp.RequestHandler)
+	}
+	key := target.RouterKey(method, path)
+	if target.started {
+		target.extraHandlers[key] = handler
+		target.rebuildRouterLocked()
+		return
+	}
+	if target.router == nil {
+		target.newRouter()
+	}
+	target.extraHandlers[key] = handler
+	target.router.Handle(method, path, handler)
+}
+
+// UnregisterHandler 移除 RegisterHandler 注册的路由。fasthttp router 不支持运行期
+// 删路由：已启动时经重建换表生效；未启动时仅移除回放记录，live 表残留由下次重建清除
+func (fh *FastHttp) UnregisterHandler(method, path string) {
+	if !fh.SharedNode.IsInit() {
+		return
+	}
+	target := fh
+	if fromPool, err := fh.SharedNode.GetSafely(); err == nil {
+		target = fromPool
+	}
+	method = strings.ToUpper(method)
+	path = convertPathParams(strings.TrimSpace(path))
+	target.Lock()
+	defer target.Unlock()
+	key := target.RouterKey(method, path)
+	if _, ok := target.extraHandlers[key]; !ok {
+		return
+	}
+	delete(target.extraHandlers, key)
+	if target.started {
+		target.rebuildRouterLocked()
+	}
 }
 
 func (fh *FastHttp) initServer() (*FastHttp, error) {
@@ -1396,8 +1591,12 @@ func (fh *FastHttp) startServer() error {
 	writeTimeout := getTimeoutDuration(fh.Config.WriteTimeout, 10) // 默认10秒
 	idleTimeout := getTimeoutDuration(fh.Config.IdleTimeout, 60)   // 默认60秒
 
+	if fh.handlerHolder == nil {
+		fh.handlerHolder = &handlerHolder{}
+	}
+	fh.handlerHolder.h.Store(fh.router)
 	fh.Server = &fasthttp.Server{
-		Handler:            fh.router.Handler,
+		Handler:            fh.handlerHolder.handler,
 		ReadTimeout:        readTimeout,
 		WriteTimeout:       writeTimeout,
 		IdleTimeout:        idleTimeout,

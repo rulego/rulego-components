@@ -28,7 +28,9 @@ import (
 	"github.com/rulego/rulego/api/types"
 	endpointApi "github.com/rulego/rulego/api/types/endpoint"
 	"github.com/rulego/rulego/endpoint/impl"
+	"github.com/rulego/rulego/node_pool"
 	"github.com/rulego/rulego/test/assert"
+	"github.com/valyala/fasthttp"
 )
 
 // getAvailablePort 获取可用端口
@@ -608,4 +610,338 @@ func TestFastHttpIdempotencyAndSafety(t *testing.T) {
 		err = ep.Close()
 		assert.Nil(t, err)
 	})
+}
+
+// 借用方（ref://）关闭时只重建共享路由表，不重启共享 server：
+// server 实例不变、耗时远低于 5s 优雅关闭超时、在途请求正常完成、被删路由 404
+func TestSharedBorrowerCloseRebuildsRouterWithoutRestart(t *testing.T) {
+	port := getAvailablePort()
+	addr := fmt.Sprintf(":%d", port)
+	config := types.NewConfig()
+	config.NodePool = node_pool.NewNodePool(config)
+
+	owner := &FastHttp{}
+	if err := owner.Init(config, types.Configuration{"server": addr}); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	handlerEntered := make(chan struct{})
+	var once sync.Once
+	if _, err := owner.AddRouter(impl.NewRouter().From("/api/slow").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		once.Do(func() { close(handlerEntered) })
+		<-release
+		return false
+	}).End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddRouter(impl.NewRouter().From("/api/ping").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		exchange.Out.SetStatusCode(http.StatusOK)
+		exchange.Out.SetBody([]byte("pong"))
+		return false
+	}).End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.NodePool.(*node_pool.NodePool).AddNode(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Destroy()
+
+	borrower := &FastHttp{}
+	if err := borrower.Init(config, types.Configuration{"server": "ref://" + addr}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := borrower.AddRouter(impl.NewRouter().From("/api/chain").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		exchange.Out.SetStatusCode(http.StatusOK)
+		exchange.Out.SetBody([]byte("ok"))
+		return false
+	}).End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	base := fmt.Sprintf("http://localhost:%d", port)
+	if resp, err := client.Get(base + "/api/chain"); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("borrower route before close: status %d", resp.StatusCode)
+		}
+	}
+
+	serverBefore := owner.GetServer()
+	respCh := make(chan error, 1)
+	go func() {
+		resp, err := client.Get(base + "/api/slow")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		respCh <- err
+	}()
+	select {
+	case <-handlerEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow handler not entered")
+	}
+
+	start := time.Now()
+	if err := borrower.Close(); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	close(release)
+
+	if owner.GetServer() != serverBefore {
+		t.Fatal("shared server instance replaced: borrower close restarted the shared server")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("borrower close took %v, expected well under the 5s graceful shutdown deadline", elapsed)
+	}
+	select {
+	case err := <-respCh:
+		if err != nil {
+			t.Fatalf("in-flight request failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight request did not complete")
+	}
+	if resp, err := client.Get(base + "/api/chain"); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("borrower route after close: status %d, want 404", resp.StatusCode)
+		}
+	}
+	if resp, err := client.Get(base + "/api/ping"); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("owner route after borrower close: status %d", resp.StatusCode)
+		}
+	}
+}
+
+// 重建回放跳过 disabled 路由，快照与 live 表一致
+func TestFastHttpRebuildSkipsDisabledRouters(t *testing.T) {
+	port := getAvailablePort()
+	owner, err := createTestEndpoint(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddRouter(createTestRouter("/ok"), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddRouter(createTestRouter("/dis"), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+
+	if err := owner.RemoveRouter(owner.RouterKey("GET", "/dis")); err != nil {
+		t.Fatal(err)
+	}
+	owner.Lock()
+	snapshot := owner.rebuildRouterLocked()
+	owner.Unlock()
+	if snapshot == nil {
+		t.Fatal("rebuild skipped on a started server")
+	}
+	if _, ok := snapshot[owner.RouterKey("GET", "/dis")]; ok {
+		t.Fatal("snapshot contains disabled router")
+	}
+	if _, ok := snapshot[owner.RouterKey("GET", "/ok")]; !ok {
+		t.Fatal("snapshot missing enabled router")
+	}
+}
+
+// 并发流量下反复关闭/重注册借用路由，-race 下无告警、请求不断
+func TestFastHttpConcurrentTrafficWithRouterRebuild(t *testing.T) {
+	port := getAvailablePort()
+	addr := fmt.Sprintf(":%d", port)
+	config := types.NewConfig()
+	config.NodePool = node_pool.NewNodePool(config)
+
+	owner := &FastHttp{}
+	if err := owner.Init(config, types.Configuration{"server": addr}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddRouter(impl.NewRouter().From("/api/ping").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		exchange.Out.SetStatusCode(http.StatusOK)
+		return false
+	}).End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.NodePool.(*node_pool.NodePool).AddNode(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Destroy()
+
+	borrower := &FastHttp{}
+	if err := borrower.Init(config, types.Configuration{"server": "ref://" + addr}); err != nil {
+		t.Fatal(err)
+	}
+	defer borrower.Close()
+	addChainRoute := func() {
+		if _, err := borrower.AddRouter(impl.NewRouter().From("/api/chain").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+			exchange.Out.SetStatusCode(http.StatusOK)
+			return false
+		}).End(), "GET"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addChainRoute()
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &http.Client{Timeout: 2 * time.Second}
+			for !stop.Load() {
+				for _, path := range []string{"/api/ping", "/api/chain"} {
+					resp, err := client.Get(fmt.Sprintf("http://localhost:%d%s", port, path))
+					if err != nil {
+						t.Errorf("request %s failed: %v", path, err)
+						return
+					}
+					code := resp.StatusCode
+					_ = resp.Body.Close()
+					// 路由被删到重注册的窗口内 404 是合法的
+					if code != http.StatusOK && code != http.StatusNotFound {
+						t.Errorf("request %s: status %d", path, code)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 20; i++ {
+		if err := borrower.Close(); err != nil {
+			t.Fatal(err)
+		}
+		addChainRoute()
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+// RegisterHandler 注册的自定义 handler 路由（如 WS 升级）在路由表重建后存活
+func TestRegisterHandlerSurvivesRebuild(t *testing.T) {
+	port := getAvailablePort()
+	owner, err := createTestEndpoint(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+
+	owner.RegisterHandler("GET", "/ws/custom/{id}", func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Custom-Handler", "yes")
+		ctx.Response.SetStatusCode(http.StatusOK)
+		id, _ := ctx.UserValue("id").(string)
+		ctx.WriteString("upgraded:" + id)
+	})
+	client := &http.Client{Timeout: 3 * time.Second}
+	base := fmt.Sprintf("http://localhost:%d", port)
+	if resp, err := client.Get(base + "/ws/custom/42"); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Custom-Handler") != "yes" {
+			t.Fatalf("custom handler route: status %d", resp.StatusCode)
+		}
+	}
+
+	// 触发路由表重建（started 后 AddRouter 走重建换表），自定义路由必须还在
+	if _, err := owner.AddRouter(createTestRouter("/api/another"), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get(base + "/ws/custom/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, 32)
+	n, _ := resp.Body.Read(body)
+	_ = resp.Body.Close()
+	if resp.Header.Get("X-Custom-Handler") != "yes" || string(body[:n]) != "upgraded:42" {
+		t.Fatalf("custom handler lost after rebuild: status %d header %q body %q",
+			resp.StatusCode, resp.Header.Get("X-Custom-Handler"), string(body[:n]))
+	}
+}
+
+// ws 借用方关闭同样不再重启共享 server（内嵌 fasthttp 端点收敛为单一重建）
+func TestWebsocketBorrowerCloseDoesNotRestartSharedServer(t *testing.T) {
+	port := getAvailablePort()
+	addr := fmt.Sprintf(":%d", port)
+	config := types.NewConfig()
+	config.NodePool = node_pool.NewNodePool(config)
+
+	owner := &FastHttp{}
+	if err := owner.Init(config, types.Configuration{"server": addr}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddRouter(impl.NewRouter().From("/api/ping").Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		exchange.Out.SetStatusCode(http.StatusOK)
+		return false
+	}).End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.NodePool.(*node_pool.NodePool).AddNode(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Destroy()
+
+	ws := &FastHttpWebsocket{}
+	if err := ws.Init(config, types.Configuration{"server": "ref://" + addr}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.AddRouter(impl.NewRouter().From("/ws/echo").End(), "GET"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	serverBefore := owner.GetServer()
+	if err := ws.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if owner.GetServer() != serverBefore {
+		t.Fatal("shared server instance replaced during websocket borrower close")
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://localhost:%d/api/ping", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner route after ws borrower close: status %d", resp.StatusCode)
+	}
+	// ws 路由挂在共享实例的 extraHandlers 上，ws Close 经 UnregisterHandler 摘除
+	resp2, err := client.Get(fmt.Sprintf("http://localhost:%d/ws/echo", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("ws route after ws borrower close: status %d, want 404", resp2.StatusCode)
+	}
 }
